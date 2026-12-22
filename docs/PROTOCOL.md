@@ -8,17 +8,18 @@ PC 受信側(本リポジトリ)と将来の Android 送信側が共有する**�
 - 役割: **PC = サーバ(受信)**、**Android = クライアント(送信)**
 
 ## 到達(ネットワーク)
-- Android は **Twingate のプライベートオーバーレイ経由**で PC の
-  **IP(または Twingate Resource DNS):port** へ接続する。
-- 経路は Twingate の認証済みオーバーレイ内。**公開ポート開放はしない**。
+- Android は **自宅 LAN または WireGuard 経由**で PC の **IP:port** へ直接接続する。
+- 外出先からは WireGuard のトンネル内を通す。**ブリッジのポートはインターネットへ公開しない**。
 - PC 側 bind は `network_mode`(`local`=127.0.0.1 / `lan`=0.0.0.0 / `custom`=指定IP)で切替。
-- TLS はアプリ層では行わない(Twingate が経路を保護)。アプリは平文 HTTP/WS。
+- TLS はアプリ層では行わない。アプリは平文 HTTP/WS(暗号化されるのは WireGuard のトンネル内のみ。
+  LAN 内は平文なので、信頼できるネットワークで使う)。
 
 ## 認証
 - 共有トークンによる多層防御。WS / HTTP とも:
   - ヘッダ `Authorization: Bearer <BRIDGE_TOKEN>`(推奨)
   - 補助として WS は `?token=<...>` クエリも許可
 - 不一致は **拒否**(HTTP 401 / WS は close)。
+- PC 側の `BRIDGE_TOKEN` が未設定(空)の場合は、**全て拒否**する(認証不要の `/ping` を除く)。
 
 ## ソース識別(重要)
 - すべての presence は **`source_id`(必須)** を伴う。論理 stream の安定 ID。
@@ -31,6 +32,15 @@ PC 受信側(本リポジトリ)と将来の Android 送信側が共有する**�
 > PC は受信した複数ソースから **1 つだけを Discord に表示**する(Discord は 1 プレゼンス枠)。
 > どれを表示するかは PC 側の調停(優先度/pin)で決まる。詳細は [`DESIGN.md`](DESIGN.md)。
 
+## 表示期限(`expires_at_ms`、任意)
+- envelope の最上位に置く任意項目(`data` の中ではない)。エポック ms。WS / HTTP 共通。
+- 指定した時刻まで、**再送なしで表示を保つ**。端末のスリープ等で再送が止まる場合に使う。
+- 未指定なら、最後の受信から TTL(`ttl_seconds`、既定 30 秒)で失効する。
+- TTL より短い値(過去の時刻を含む)は TTL まで延ばす。上限は受信から **3 時間**。
+- 期限前でも、WS の切断や `clear` では**即失効**する。
+- 期限は受信ごとに計算し直す。延長中に送る更新にも毎回付ける。
+- 後方互換の任意項目のため、契約バージョンは 1 のまま。
+
 ---
 
 ## WebSocket(主経路)
@@ -41,7 +51,8 @@ PC 受信側(本リポジトリ)と将来の Android 送信側が共有する**�
 // プレゼンス更新
 { "op": "presence", "kind": "generic" | "music",
   "source_id": "phone-music", "source_name": "Phone • Music",
-  "seq": 12, "data": { /* kind に対応する data。下記スキーマ参照 */ } }
+  "seq": 12, "expires_at_ms": 1767225600000, // どちらも任意
+  "data": { /* kind に対応する data。下記スキーマ参照 */ } }
 
 // クリア(source_id 省略 = この接続の全ソース)
 { "op": "clear", "source_id": "phone-music" }
@@ -65,7 +76,7 @@ PC 受信側(本リポジトリ)と将来の Android 送信側が共有する**�
 
 | Method | Path | Body | 応答 |
 |---|---|---|---|
-| POST | `/presence` | `{ "kind", "source_id", "source_name"?, "data" }` | `200 { "ok": true }` |
+| POST | `/presence` | `{ "kind", "source_id", "source_name"?, "expires_at_ms"?, "data" }` | `200 { "ok": true }` |
 | POST | `/clear` | `{ "source_id"? }`(省略=全) | `200 { "ok": true }` |
 | GET | `/health` | — | `{ "status":"ok", "discord":"connected"|"disconnected", "active_source": str|null }` |
 | GET | `/ping` | —(**認証不要**) | `200 { "pong": true }` — 到達確認専用。状態情報は返さない |
@@ -77,8 +88,8 @@ PC 受信側(本リポジトリ)と将来の Android 送信側が共有する**�
 ### kind = "generic"(全フィールド任意、`details` か `state` のいずれかは必須)
 | フィールド | 型 | 備考 / 制限 |
 |---|---|---|
-| `details` | string | 1行目。**≤128 文字** |
-| `state` | string | 2行目。**≤128 文字** |
+| `details` | string | 1行目。**≤128 文字**。1文字の値は PC 側で見えない文字を補って送る |
+| `state` | string | 2行目。**≤128 文字**。1文字の値の扱いは `details` と同じ |
 | `activity_type` | enum | `"playing"`(既定)/`"listening"`/`"watching"`/`"competing"` |
 | `large_image` | string | アセットキー or 外部 https URL |
 | `large_text` | string | ≤128 文字 |
@@ -103,7 +114,8 @@ PC 受信側(本リポジトリ)と将来の Android 送信側が共有する**�
 | `source_url` | string | 任意(ボタン等に利用可) |
 
 > **進捗の更新方針**: 毎秒送らない。`start/end` を一度送れば Discord が経過を描画する。
-> 曲変更・再生/一時停止・シーク時のみ送る。
+> 曲変更・再生/一時停止・シーク時に送る。加えて、表示を保つには TTL(既定 30 秒)より短い間隔で
+> 同じ内容を再送する(`ping` では延びない)。PC は内容が同じなら Discord へ送り直さない。
 
 ### 手動(manual)モードについて
 `kind="manual"` は **PC 内部のソース**(GUI で編集)であり、**ネットワーク契約には現れない**。

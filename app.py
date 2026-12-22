@@ -1,7 +1,7 @@
 """エントリポイント。
 
 config/.env 読込 → QApplication + qasync ループ起動 → Engine を結線 →
-トレイ常駐。GUI(Qt)と受信/IPC(asyncio)は qasync により単一ループ・単一
+トレイ常駐(`--headless` なら GUI なしで受信と Discord 送信だけを行う)。GUI(Qt)と受信/IPC(asyncio)は qasync により単一ループ・単一
 スレッドで同居する。GUI コールバックからの状態変更は asyncio.ensure_future で
 同じループに委譲する(SourceRegistry の競合を避ける)。
 """
@@ -13,9 +13,12 @@ import logging
 import signal
 import sys
 from pathlib import Path
-from typing import Any, Awaitable
+from typing import TYPE_CHECKING, Any, Awaitable
 
 from config.store import ConfigStore, Secrets
+
+if TYPE_CHECKING:
+    from core.engine import Engine
 
 logger = logging.getLogger(__name__)
 
@@ -50,14 +53,67 @@ def _ensure_log_streams() -> None:
     sys.stderr = sys.stderr or log_file
 
 
+def _load_secrets() -> Secrets:
+    """設定画面の保存先と同じカレントの .env を優先して読む。"""
+    env_path = Path(".env")
+    return Secrets.load(env_path if env_path.exists() else None)
+
+
+async def _serve_headless(engine: "Engine") -> None:
+    """SIGINT/SIGTERM を受けるまで Engine を動かし、表示を消してから終了する。"""
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:  # Windows の asyncio は未対応
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+    try:
+        await engine.start()
+        await stop.wait()
+    finally:
+        await engine.stop()
+
+
+def _run_headless() -> int:
+    from core.engine import Engine
+
+    store = ConfigStore(Path("config.json"))
+    config = store.load()
+    secrets = _load_secrets()
+    missing = [
+        name
+        for name, value in (
+            ("DISCORD_CLIENT_ID", secrets.discord_client_id),
+            ("BRIDGE_TOKEN", secrets.bridge_token),
+        )
+        if not value
+    ]
+    if missing:
+        logger.error(".env に %s を設定してください。", " / ".join(missing))
+        return 2
+
+    async def _main() -> None:
+        await _serve_headless(Engine(config, secrets, store=store, env_path=Path(".env")))
+
+    try:
+        asyncio.run(_main())
+    except OSError:  # 待ち受け失敗の詳細は Engine が記録済み
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_log_streams()
     logging.basicConfig(level=logging.INFO)
 
+    if "--headless" in (argv if argv is not None else sys.argv):
+        return _run_headless()
+
     # 重い GUI/非同期依存は main 内で遅延 import(テストや headless 解析を妨げない)。
     import qasync
     from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
     from core.engine import Engine
     from gui.config_window import ConfigWindow
@@ -65,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
 
     store = ConfigStore(Path("config.json"))
     config = store.load()
-    secrets = Secrets.load()
+    secrets = _load_secrets()
 
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName("Wara's-discordRPC")
@@ -85,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             config["network_mode"] = vals["network_mode"]
             store.save(config)
-            secrets = Secrets.load()
+            secrets = _load_secrets()
         else:
             logger.warning("初期設定がキャンセルされました。設定タブから後で設定できます。")
 
@@ -108,7 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.ensure_future(_shutdown())
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
-        QMessageBox.warning(None, "Wara's-discordRPC", "システムトレイが利用できません。")
+        # ダイアログを出すと閉じるまで受信サーバが起動しない。Linux ではトレイの起動が
+        # 後になることもあるため、記録だけして続行する。
+        logger.warning("システムトレイが利用できません。トレイなしで動かす場合は --headless を使ってください。")
 
     icon_path = _resource_path("assets/tray_icon.png")
     icon = QIcon(str(icon_path)) if icon_path.exists() else None
@@ -121,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     # Windows では SIGINT のハンドラ設定が一部制限されるため握りつぶす。
     with contextlib.suppress(ValueError, RuntimeError, AttributeError):
         signal.signal(signal.SIGINT, lambda *_: quit_app())
+        signal.signal(signal.SIGTERM, lambda *_: quit_app())
 
     with loop:
         loop.create_task(engine.start())

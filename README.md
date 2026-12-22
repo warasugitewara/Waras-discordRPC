@@ -18,7 +18,8 @@ Discord のローカル IPC(名前付きパイプ)は同じ PC 上のプロセ�
 - ✍️ 手動モード(PC 側だけで自作プレゼンスを表示)
 - 🖥️ タスクトレイ常駐 + 設定 GUI(初回セットアップウィザード付き)
 - 📡 WebSocket(主)/ HTTP(補助)で受信
-- 🔒 Twingate 前提・既定 bind `127.0.0.1`(公開ポート開放なし)
+- 🐧 Arch Linux 対応・GUI なしの `--headless` 起動([手順](docs/SETUP.md#5-arch-linux))
+- 🔒 自宅 LAN / WireGuard 前提・既定 bind `127.0.0.1`(公開ポート開放なし)
 
 ## 🚀 クイックスタート
 

@@ -5,6 +5,7 @@ PresenceManager の再評価をトリガーする。契約の詳細は docs/PROT
 """
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 from collections import deque
@@ -21,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 RATE_LIMIT_MAX_MESSAGES = 10
 RATE_LIMIT_WINDOW_SECONDS = 1.0
+# expires_at_ms で延ばせる表示時間の上限(送信側が消えたまま残り続けるのを防ぐ)。
+MAX_TTL_SECONDS = 3 * 60 * 60
 
 
 class DiscordStatusProvider(Protocol):
@@ -84,7 +87,16 @@ def create_app(
     limiter = rate_limiter or RateLimiter()
 
     def _authorized(request: web.Request) -> bool:
-        return _extract_token(request) == bridge_token
+        token = _extract_token(request)
+        if not bridge_token or token is None:
+            return False  # トークン未設定のまま誰でも通すことを防ぐ
+        return hmac.compare_digest(token.encode(), bridge_token.encode())
+
+    def _ttl_for(envelope: PresenceEnvelope) -> float:
+        if envelope.expires_at_ms is None:
+            return ttl_seconds
+        remaining = envelope.expires_at_ms / 1000 - time.time()
+        return max(ttl_seconds, min(remaining, MAX_TTL_SECONDS))
 
     async def _apply_presence(envelope: PresenceEnvelope, origin_conn: Any = None) -> None:
         registry.upsert(
@@ -92,7 +104,7 @@ def create_app(
             envelope.kind,
             envelope.data.model_dump(),
             name=envelope.source_name,
-            ttl_seconds=ttl_seconds,
+            ttl_seconds=_ttl_for(envelope),
             origin_conn=origin_conn,
         )
         await presence_manager.reevaluate()
@@ -120,45 +132,50 @@ def create_app(
         logger.info("WS 接続確立 (peer=%s)", peer)
         await ws.send_json({"op": "ready"})
 
-        async for msg in ws:
-            if msg.type != web.WSMsgType.TEXT:
-                continue
-            if not limiter.allow(ws):
-                await ws.send_json({"op": "error", "message": "rate limit exceeded"})
-                continue
-
-            try:
-                payload = msg.json()
-            except ValueError:
-                await ws.send_json({"op": "error", "message": "invalid json"})
-                continue
-
-            op = payload.get("op")
-            if op == "ping":
-                await ws.send_json({"op": "pong"})
-            elif op == "presence":
-                try:
-                    envelope = PresenceEnvelope.model_validate(payload)
-                except ValidationError as exc:
-                    await ws.send_json({"op": "error", "message": str(exc)})
+        try:
+            async for msg in ws:
+                if msg.type != web.WSMsgType.TEXT:
                     continue
-                await _apply_presence(envelope, origin_conn=ws)
-                if envelope.seq is not None:
-                    await ws.send_json({"op": "ack", "seq": envelope.seq})
-            elif op == "clear":
-                try:
-                    envelope = ClearEnvelope.model_validate(payload)
-                except ValidationError as exc:
-                    await ws.send_json({"op": "error", "message": str(exc)})
+                if not limiter.allow(ws):
+                    await ws.send_json({"op": "error", "message": "rate limit exceeded"})
                     continue
-                await _apply_clear(envelope, origin_conn=ws)
-            else:
-                await ws.send_json({"op": "error", "message": f"unknown op: {op}"})
 
-        logger.info("WS 切断 (peer=%s, close_code=%s)", peer, ws.close_code)
-        limiter.release(ws)
-        registry.expire_for_conn(ws)
-        await presence_manager.reevaluate()
+                try:
+                    payload = msg.json()
+                except ValueError:
+                    await ws.send_json({"op": "error", "message": "invalid json"})
+                    continue
+
+                if not isinstance(payload, dict):
+                    await ws.send_json({"op": "error", "message": "message must be an object"})
+                    continue
+
+                op = payload.get("op")
+                if op == "ping":
+                    await ws.send_json({"op": "pong"})
+                elif op == "presence":
+                    try:
+                        envelope = PresenceEnvelope.model_validate(payload)
+                    except ValidationError as exc:
+                        await ws.send_json({"op": "error", "message": str(exc)})
+                        continue
+                    await _apply_presence(envelope, origin_conn=ws)
+                    if envelope.seq is not None:
+                        await ws.send_json({"op": "ack", "seq": envelope.seq})
+                elif op == "clear":
+                    try:
+                        envelope = ClearEnvelope.model_validate(payload)
+                    except ValidationError as exc:
+                        await ws.send_json({"op": "error", "message": str(exc)})
+                        continue
+                    await _apply_clear(envelope, origin_conn=ws)
+                else:
+                    await ws.send_json({"op": "error", "message": f"unknown op: {op}"})
+        finally:
+            logger.info("WS 切断 (peer=%s, close_code=%s)", peer, ws.close_code)
+            limiter.release(ws)
+            registry.expire_for_conn(ws)
+            await presence_manager.reevaluate()
         return ws
 
     async def handle_presence(request: web.Request) -> web.Response:
@@ -207,7 +224,7 @@ def create_app(
 
     async def handle_ping(request: web.Request) -> web.Response:
         # 認証不要の到達確認。スマホのブラウザで http://<PC>:<port>/ping を開けば
-        # 「Twingate 経路の問題」か「トークン等アプリ設定の問題」かを切り分けられる。
+        # 「VPN 等の経路の問題」か「トークン等アプリ設定の問題」かを切り分けられる。
         # 情報は返さない(疎通の事実のみ)。
         logger.info("GET /ping (peer=%s)", request.remote)
         return web.json_response({"pong": True})

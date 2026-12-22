@@ -53,7 +53,11 @@ def map_generic(data: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] 
     return activity
 
 
-def map_music(data: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] | None:
+def map_music(
+    data: dict[str, Any],
+    config: dict[str, Any],
+    received_at: float | None = None,
+) -> dict[str, Any] | None:
     blacklist = config.get("blacklist", [])
     if _is_blacklisted(data.get("title"), blacklist) or _is_blacklisted(data.get("artist"), blacklist):
         return None
@@ -70,7 +74,9 @@ def map_music(data: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] | 
     duration_ms = data.get("duration_ms")
     position_ms = data.get("position_ms")
     if not paused and duration_ms is not None and position_ms is not None:
-        start = int(time.time() * 1000) - position_ms
+        # position_ms は受信時点の位置。送信が保留されてもずれないよう受信時刻を基準にする。
+        base = received_at if received_at is not None else time.time()
+        start = int(base * 1000) - position_ms
         activity["start"] = start
         activity["end"] = start + duration_ms
     elif paused:
@@ -106,7 +112,7 @@ def to_activity(kind: str, data: dict[str, Any], config: dict[str, Any], **kwarg
     if kind == "generic":
         return map_generic(data, config)
     if kind == "music":
-        return map_music(data, config)
+        return map_music(data, config, received_at=kwargs.get("received_at"))
     if kind == "manual":
         return map_manual(data, config, online_since_ms=kwargs.get("online_since_ms"))
     raise ValueError(f"unknown kind: {kind}")

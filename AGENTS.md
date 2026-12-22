@@ -35,7 +35,7 @@ Claude Code は `CLAUDE.md` 経由でここを参照する。**着手前に必�
 - **レート ~1 更新/15 秒**・同一 activity は再送しない(短時間に連投すると presence が消える)。
 - **フィールド制限**: details / state ≤ 128 文字、button label ≤ 32 文字・最大 2 個・URL は `http(s)`。
 - **並行性**: 状態変更は単一 qasync(asyncio)ループ上のみで行う。GUI(Qt)コールバックはループへ委譲。
-- **ネットワーク**: Twingate 前提・既定 bind は `127.0.0.1`。**公開ポート開放しない**。
+- **ネットワーク**: 自宅 LAN / WireGuard 前提・既定 bind は `127.0.0.1`。**公開ポート開放しない**。
 - **秘密情報**: コード埋め込み禁止。`.env`(`BRIDGE_TOKEN` / `DISCORD_CLIENT_ID`)で管理。
   `.env` / `config.json` は **git 管理外**(`.gitignore` 済み)。
 

@@ -106,6 +106,8 @@ class PresenceEnvelope(BaseModel):
     source_id: str = Field(min_length=1)
     source_name: str | None = None
     seq: int | None = None
+    # この時刻(エポック ms)まで再送なしで表示を保つ。端末のスリープで再送が止まる場合に使う。
+    expires_at_ms: int | None = None
     data: PresenceData
 
     @model_validator(mode="before")

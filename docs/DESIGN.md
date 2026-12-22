@@ -26,8 +26,8 @@
 - **手動(ローカル)モード(RikoRPC風)**: Android の信号なしに、PC 側だけで
   details/state/画像/ボタン等を入力して自作プレゼンスを表示。これも 1 つの
   「ソース(`source_id="manual"`)」として同じ仕組みで管理。
-- ネットワーク到達は **Twingate のプライベートオーバーレイ経由**を前提(公開ポート開放しない)。
-  サーバは到達可能な IP にバインドし、Android は **IP:port で接続**(Twingate 透過のため追加実装不要)。
+- ネットワーク到達は **自宅 LAN または WireGuard 経由**を前提(ブリッジのポートは公開しない)。
+  サーバは到達可能な IP にバインドし、Android は **IP:port で直接接続**(VPN 透過のため追加実装不要)。
   既定 bind は `127.0.0.1`(安全側)、GUI の「ネットワークモード」で IP/`0.0.0.0` へ切替。
 
 ### 非スコープ(v1外)
@@ -98,7 +98,7 @@ discord_rpc(pypresence) → ローカルDiscord
 **Source(`core/sources.py` の保持単位)**:
 ```
 Source { source_id, name, kind(generic|music|manual), enabled, priority(int),
-         pinned(bool), data(dict|None), updated_at, expires_at|None, origin_conn|None }
+         pinned(bool), data(dict|None), updated_at, activated_at, expires_at|None, origin_conn|None }
 ```
 - feed ソースは初出時に自動登録し、以後 GUI に残す(idle 時もトグル可能)。
   enabled / priority / name は config に永続化(`source_id` キー)。data 自体は揮発。
@@ -106,7 +106,8 @@ Source { source_id, name, kind(generic|music|manual), enabled, priority(int),
 
 **調停 `presence_manager.select_active()`**:
 1. 候補 = `enabled` かつ data 有り かつ 未失効(`expires_at` 未到来 or None)のソース。
-2. `pinned=True` のソースが候補にあれば最優先。無ければ `(priority desc, updated_at desc)` で先頭。
+2. `pinned=True` のソースが候補にあれば最優先。無ければ `priority` が高い方。
+   同じ優先度なら**後から始まった方**(`activated_at`)。キープアライブでは入れ替わらない。
 3. 勝者を mapper で activity 化。**前回送信と同一なら送らない**。最小 15s 間隔でレート制御(合体)。
 4. 候補ゼロなら `clear()`(`auto_clear_on_disconnect` / TTL 方針に従う)。
 - 再評価トリガ: feed 受信 / GUI トグル・優先度変更・pin 変更 / 手動編集 / TTL 満了タイマ / WS 切断。
@@ -159,13 +160,13 @@ WS 切断時はその conn が供給した `source_id` 群を即時失効(`auto_
 - ログ: 接続状態・調停結果・送信 activity・エラーをファイル + トレイ通知に出力。
 
 ## セキュリティ
-- **Twingate 前提**: PC を Twingate Resource(IP + 対象 port のみ)として公開し、Android は
-  Twingate クライアントとしてアクセス。**ポート開放/公開エンドポイント不要**、
-  ユーザ単位の認証付きオーバーレイ内通信 = 外部露出を最小化。Cloudflare Tunnel は代替。
+- **LAN / WireGuard 前提**: Android は自宅 LAN 内、または WireGuard のトンネル経由で PC の IP に
+  直接アクセス。**ブリッジのポート開放/公開エンドポイント不要**。VPN 終端のファイアウォールでは
+  PC 宛の対象 port のみ許可し、露出を最小化。Cloudflare Tunnel は代替。
 - 多層防御: **共有トークン認証 + 受信レート制限**。`network_mode=lan`(0.0.0.0)でもトークン必須。
 - bind は必要 IP のみ。`network_mode=local` 既定で誤公開を防止。
 - 入力は pydantic で検証(buttons 数 / URL スキーム / 文字長など)。
-- TLS: Twingate オーバーレイ内のためアプリは平文 HTTP/WS で可(経路は Twingate が保護)。
+- TLS: アプリは平文 HTTP/WS(外出先からの経路は WireGuard が暗号化。LAN 内は信頼できる前提)。
 
 ## プロジェクト構成
 ```
@@ -195,7 +196,7 @@ Waras-discordRPC/
    source_id 処理 + 切断時失効。テストクライアントで結合テスト。
 6. **GUI**: qasync で Qt + ループ同居 → tray → config_window(接続/ネットワーク・**ソース一覧**・
    **手動編集**・表示/アセット/ブラックリスト)→ preview。GUI 操作 → SourceRegistry 更新をループへ委譲。
-7. **tools/send_test.py + 手動E2E**: ローカル → Twingate の順で目視確認。
+7. **tools/send_test.py + 手動E2E**: ローカル → LAN / WireGuard の順で目視確認。
 8. **配布**: PyInstaller `build.spec`、`start.bat`/`build.bat`。
 
 ## 検証(完了基準)
@@ -210,8 +211,8 @@ Waras-discordRPC/
    GUI ソース一覧で **片方を off/優先度変更/pin** して表示が切替わることを目視 → **手動モード**で
    任意の details/state/画像キーを入力しオンライン化 → 表示を目視。`/clear` で消える、Discord 再起動時の
    再接続、トレイの開始/停止/状態を確認。※ **ボタンは自分には見えない**ため確認は別アカウント/友人で。
-4. **手動E2E(Twingate)**: `network_mode=twingate` で PC IP に bind → PC を Twingate Resource 化 →
-   スマホの Twingate クライアントから `http://<PC-IP>:<port>/health` 到達を確認 →
+4. **手動E2E(LAN / WireGuard)**: `network_mode=lan`(または `custom` で PC の IP)で bind →
+   スマホのブラウザから `http://<PCのIP>:<port>/ping` 到達を LAN 内と WireGuard 経由の両方で確認 →
    実機 Android の簡易送信(または send_test 相当)で RPC 反映を目視。トークン不一致が拒否されることも確認。
 
 ## 既知のリスク・実装時に確認する点

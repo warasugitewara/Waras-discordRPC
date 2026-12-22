@@ -1,0 +1,18 @@
+# systemd user service(GUI なしの --headless で常駐させる)
+# 導入手順は docs/SETUP.md の「Arch Linux」を参照。
+# WorkingDirectory と ExecStart のパスは、リポジトリを置いた場所に合わせて変更する。
+# .env と config.json は WorkingDirectory から読まれる。
+
+[Unit]
+Description=Wara's-discordRPC (headless)
+
+[Service]
+WorkingDirectory=%h/Projects/Waras-discordRPC
+ExecStart=%h/Projects/Waras-discordRPC/.venv/bin/python app.py --headless
+Restart=on-failure
+RestartSec=5
+# 2 = .env の必須項目が未設定。再起動しても直らないため繰り返さない
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target

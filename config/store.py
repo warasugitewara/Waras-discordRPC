@@ -113,6 +113,6 @@ class Secrets:
         """.env の BRIDGE_TOKEN / DISCORD_CLIENT_ID を更新する(他キーは保持、無ければ作成)。"""
         path = Path(env_path)
         if not path.exists():
-            path.touch()
+            path.touch(mode=0o600)
         set_key(str(path), "BRIDGE_TOKEN", bridge_token)
         set_key(str(path), "DISCORD_CLIENT_ID", discord_client_id)

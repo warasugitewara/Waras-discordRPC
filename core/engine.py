@@ -128,7 +128,7 @@ class Engine:
                 "受信サーバを %s:%s で起動できませんでした (%s)。"
                 "bind がこの PC のインターフェースに存在しない IP の場合は 0.0.0.0 を、"
                 "ポート使用中の場合は port の変更を検討してください。"
-                "Twingate の Resource IP は PC 側インターフェースには付与されないため bind には使えません。",
+                "VPN 側の IP など、この PC のインターフェースに付いていない IP は bind には使えません。",
                 bind, port, exc,
             )
             raise
@@ -200,6 +200,8 @@ class Engine:
 
     async def clear_manual(self) -> None:
         self._registry.clear_source(MANUAL_SOURCE_ID)
+        self._config["manual"] = None  # 残すと次回起動時に復活する
+        self._save()
         await self._reevaluate_and_notify()
 
     # ---- 接続設定(GUI/ウィザード用) ----
@@ -266,7 +268,9 @@ class Engine:
         preview = None
         active = self._registry.get(active_id) if active_id else None
         if active is not None and active.data is not None:
-            preview = to_activity(active.kind, active.data, self._config)
+            preview = to_activity(
+                active.kind, active.data, self._config, received_at=active.updated_at
+            )
 
         return {
             "discord_connected": self._discord_rpc.connected,
@@ -339,4 +343,6 @@ class Engine:
                 logger.exception("listener callback error")
 
     def _handle_discord_state(self, state: str) -> None:
+        if state == "disconnected":
+            self._pm.forget_sent()
         self._notify()

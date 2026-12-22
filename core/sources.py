@@ -21,6 +21,8 @@ class Source:
     pinned: bool = False
     data: dict[str, Any] | None = None
     updated_at: float | None = None
+    # データなし/失効の状態から有効になった時刻。同じ優先度の調停に使う。
+    activated_at: float | None = None
     expires_at: float | None = None
     origin_conn: Any | None = None
 
@@ -58,6 +60,10 @@ class SourceRegistry:
             source = Source(source_id=source_id, name=name or source_id, kind=kind)
             self._apply_persisted_settings(source)
             self._sources[source_id] = source
+        # キープアライブのたびに勝者が入れ替わらないよう、有効な間は開始時刻を保つ。
+        # manual は利用者が「適用」した時点を開始とみなす。
+        if kind == "manual" or source.data is None or source.is_expired(now):
+            source.activated_at = now
         source.kind = kind
         source.data = data
         source.updated_at = now
